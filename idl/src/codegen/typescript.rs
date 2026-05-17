@@ -2320,6 +2320,23 @@ fn is_u8_type(ty: &IdlType) -> bool {
     matches!(ty, IdlType::Primitive(p) if p == "u8")
 }
 
+fn builtin_defined_primitive(name: &str) -> Option<&'static str> {
+    match name {
+        "PodBool" => Some("bool"),
+        "PodU8" => Some("u8"),
+        "PodI8" => Some("i8"),
+        "PodU16" => Some("u16"),
+        "PodI16" => Some("i16"),
+        "PodU32" => Some("u32"),
+        "PodI32" => Some("i32"),
+        "PodU64" => Some("u64"),
+        "PodI64" => Some("i64"),
+        "PodU128" => Some("u128"),
+        "PodI128" => Some("i128"),
+        _ => None,
+    }
+}
+
 fn ts_type(ty: &IdlType) -> String {
     match ty {
         IdlType::Primitive(p) => match p.as_str() {
@@ -2333,7 +2350,9 @@ fn ts_type(ty: &IdlType) -> String {
             other => other.to_string(),
         },
         IdlType::Option { option } => format!("{} | null", ts_type(option)),
-        IdlType::Defined { defined } => defined.name.clone(),
+        IdlType::Defined { defined } => builtin_defined_primitive(&defined.name)
+            .map(|primitive| ts_type(&IdlType::Primitive(primitive.to_string())))
+            .unwrap_or_else(|| defined.name.clone()),
         IdlType::Vec { vec } => format!("Array<{}>", ts_type(vec)),
         IdlType::Array { array } => {
             let (item, _size) = array;
@@ -2374,7 +2393,9 @@ fn ts_codec(ty: &IdlType, target: TsTarget) -> String {
             other => format!("/* unknown: {} */", other),
         },
         IdlType::Option { option } => format!("getOptionCodec({})", ts_codec(option, target)),
-        IdlType::Defined { defined } => format!("{}Codec", defined.name),
+        IdlType::Defined { defined } => builtin_defined_primitive(&defined.name)
+            .map(|primitive| ts_codec(&IdlType::Primitive(primitive.to_string()), target))
+            .unwrap_or_else(|| format!("{}Codec", defined.name)),
         IdlType::Vec { vec } => {
             format!(
                 "getArrayCodec({}, {{ size: getU32Codec() }})",
@@ -2506,7 +2527,11 @@ fn collect_used_codecs(idl: &Idl) -> HashSet<String> {
                     visit_type_into(&array.0, used);
                 }
             }
-            IdlType::Defined { .. } => {}
+            IdlType::Defined { defined } => {
+                if let Some(primitive) = builtin_defined_primitive(&defined.name) {
+                    used.insert(primitive.to_string());
+                }
+            }
             IdlType::Generic { .. } => {}
         }
     }
@@ -2564,3 +2589,76 @@ const MATCH_DISC_HELPER: &str = r#"function matchDisc(data: Uint8Array, disc: Ui
   return true;
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{Endian, IdlAccountNode, IdlCodecItem, IdlDefinedRef, IdlMetadata, Storage};
+
+    fn pod_u64_vec_idl() -> Idl {
+        let pod_u64 = IdlType::Defined {
+            defined: IdlDefinedRef {
+                name: "PodU64".to_string(),
+                generics: vec![],
+            },
+        };
+
+        Idl {
+            spec: "quasar-idl/1.0.0".to_string(),
+            name: "pod_vec_check".to_string(),
+            version: "0.1.0".to_string(),
+            address: "11111111111111111111111111111111".to_string(),
+            metadata: IdlMetadata::default(),
+            docs: vec![],
+            instructions: vec![IdlInstruction {
+                name: "pod_vec".to_string(),
+                discriminator: vec![1],
+                docs: vec![],
+                accounts: Vec::<IdlAccountNode>::new(),
+                args: vec![IdlArg {
+                    name: "nums".to_string(),
+                    ty: IdlType::Vec {
+                        vec: Box::new(pod_u64.clone()),
+                    },
+                    codec: Some(IdlCodec::SizePrefixed {
+                        prefix: ScalarRepr {
+                            ty: "u16".to_string(),
+                            endian: Endian::Le,
+                        },
+                        storage: Storage::Inline,
+                        max_bytes: Some(128),
+                        max_items: Some(16),
+                        encoding: None,
+                        item: Some(Box::new(IdlCodecItem {
+                            ty: pod_u64,
+                            codec: None,
+                        })),
+                    }),
+                    docs: vec![],
+                }],
+                layout: None,
+                returns: None,
+                effects: vec![],
+                remaining_accounts: None,
+            }],
+            accounts: vec![],
+            types: vec![],
+            events: vec![],
+            errors: vec![],
+            constants: vec![],
+            wrappers: None,
+            extensions: None,
+            hashes: None,
+        }
+    }
+
+    #[test]
+    fn kit_client_maps_pod_u64_vec_to_bigint_array() {
+        let ts = generate_ts_client_kit(&pod_u64_vec_idl());
+
+        assert!(ts.contains("nums: Array<bigint>;"));
+        assert!(ts.contains("getArrayCodec(getU64Codec(), { size: input.nums.length })"));
+        assert!(ts.contains("getArrayCodec(getU64Codec(), { size: Number(numsLen) })"));
+        assert!(!ts.contains("PodU64Codec"));
+    }
+}
